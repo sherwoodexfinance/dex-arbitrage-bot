@@ -1,0 +1,27 @@
+# Core blockchain
+web3==7.6.0
+eth-account==0.13.5
+eth-utils==5.1.0
+
+# Async support
+aiohttp==3.9.5
+aiosqlite==0.20.0
+
+# CLI
+typer==0.12.5
+rich==13.7.1
+
+# Configuration
+python-dotenv==1.0.1
+pydantic==2.8.2
+pydantic-settings==2.4.0
+PyYAML==6.0.1
+
+# Security
+cryptography==42.0.8
+
+# Logging
+loguru==0.7.2
+
+# Utils
+tenacity==8.4.2

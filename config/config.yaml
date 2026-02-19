@@ -1,0 +1,261 @@
+# ===========================================
+# ARBITRAGE BOT CONFIGURATION
+# ===========================================
+# 
+# IMPORTANT: 
+# - Minimum liquidity filter: $35,000 USD (excludes shitcoins)
+# - Profitability calculation includes gas costs
+# - Dry-run mode enabled by default for safety
+# 
+# ===========================================
+
+# -------------------------------------------
+# BLOCKCHAIN NETWORKS
+# -------------------------------------------
+
+networks:
+  base:
+    name: "BASE"
+    chain_id: 8453
+    rpc_url: "${BASE_RPC_URL}"
+    explorer: "https://basescan.org"
+    native_token: "ETH"
+    
+  bnb:
+    name: "BNB Chain"
+    chain_id: 56
+    rpc_url: "${BNB_RPC_URL}"
+    explorer: "https://bscscan.com"
+    native_token: "BNB"
+
+# -------------------------------------------
+# DEX CONFIGURATIONS (ALL SUPPORTED DEXES)
+# -------------------------------------------
+
+dexes:
+  # BASE Network DEXes
+  uniswap_v3_base:
+    name: "Uniswap V3"
+    network: "base"
+    type: "v3"
+    factory: "0x33128a16281d9F7f15f1cB6BE84b5f1b05c37234"
+    quoter: "0x3d4e25A08a05408A267705378544dAf89Cd20e63"
+    router: "0x2626664c2603336E57B271C3C065374e66104875"
+    fee_tiers: [100, 500, 3000, 10000]
+    
+  baseswap:
+    name: "BaseSwap"
+    network: "base"
+    type: "v2"
+    factory: "0xFDa619b6d20975180614e162bC6dD7cC69b0944F"
+    router: "0x327Df1E66680a774759e23b02c45B6B6B73d58f8"
+    
+  aerodrome:
+    name: "Aerodrome"
+    network: "base"
+    type: "v2"
+    factory: "0x420DD381731AE5D7b05990e08650475d505056dD"
+    router: "0xcF77a3Ba0A2104FAfa62b3d6a589f0cBB02CfCf0"
+    
+  sushiswap_base:
+    name: "SushiSwap V3"
+    network: "base"
+    type: "v3"
+    factory: "0x7a0a6dD1a5a0582B3B8b05D54b1145A516Cac11a"
+    router: "0x8B19219432e23445239b7af8a3A3388C689F91CD"
+    fee_tiers: [100, 500, 3000, 10000]
+    
+  pancakeswap_v3_base:
+    name: "PancakeSwap V3"
+    network: "base"
+    type: "v3"
+    factory: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+    router: "0x1b81D678ffb9C026173b7D7399083a6d18D27054"
+    fee_tiers: [100, 500, 2500, 10000]
+  
+  # BNB Chain DEXes
+  pancakeswap_v2:
+    name: "PancakeSwap V2"
+    network: "bnb"
+    type: "v2"
+    factory: "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350cB73"
+    router: "0x10ED43C718714eb63d5aA57B78B54704EaC0b0bf"
+    
+  pancakeswap_v3:
+    name: "PancakeSwap V3"
+    network: "bnb"
+    type: "v3"
+    factory: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+    router: "0x1b81D678ffb9C026173b7D7399083a6d18D27054"
+    fee_tiers: [100, 500, 2500, 10000]
+    
+  uniswap_v3_bnb:
+    name: "Uniswap V3"
+    network: "bnb"
+    type: "v3"
+    factory: "0xdB1d10011AD0Ff90774D0C75B8863dB60726107D"
+    quoter: "0x78D78E420Da98ad378D7799b2f5404f3914C5927"
+    router: "0xB971eF87ede56355B3630BB8cBd0938407983109"
+    fee_tiers: [100, 500, 2500, 3000, 10000]
+    
+  sushiswap_bnb:
+    name: "SushiSwap"
+    network: "bnb"
+    type: "v2"
+    factory: "0xc35DADB65012eC57a74484A896a9c10C34804a94"
+    router: "0x1b02dA8Cb0d097eB8D57A175b8897d013805ddF5"
+    
+  biswap:
+    name: "BiSwap"
+    network: "bnb"
+    type: "v2"
+    factory: "0x858EaB2e3076E75381773fC8E1F24b0c263ABeF7"
+    router: "0xbb4CB52027592C6E16e2934072Cc70B1F8242fC6"
+    
+  mdex:
+    name: "MDEX"
+    network: "bnb"
+    type: "v2"
+    factory: "0x5616D840c8Ca97c50942987Cabb6F8e043abC229"
+    router: "0x1d309Ef09009776fA983437f991C25F693705758"
+    
+  baby_swap:
+    name: "BabySwap"
+    network: "bnb"
+    type: "v2"
+    factory: "0x3C513B6C49979648bAB530624346eBF62Ab1f3f3"
+    router: "0x53Fc719347019855dBC03313ac865F22B13aB51A"
+
+# -------------------------------------------
+# TOKEN PAIRS TO MONITOR (Auto-Discovered)
+# -------------------------------------------
+# The bot will automatically discover ALL tokens and LPs
+# Only pairs with liquidity >= $35,000 are included
+# -------------------------------------------
+
+token_pairs:
+  # These are seed pairs - the bot discovers ALL others automatically
+  - [USDC, WETH]    # Stable + Native wrapper
+  - [USDT, WETH]
+  - [DAI, WETH]
+  - [USDC, USDT]   # Stable-Stable pairs (low slippage)
+  
+  # Popular tokens on BASE
+  - [USDC, EURC]   # Euro stablecoin
+  
+  # Popular tokens on BNB Chain  
+  - [USDT, USDC]
+  - [WBNB, USDT]
+  - [WBNB, USDC]
+  - [CAKE, USDT]
+  - [CAKE, WBNB]
+
+# -------------------------------------------
+# RISK MANAGEMENT
+# -------------------------------------------
+
+risk:
+  # Minimum liquidity for ANY pool (excludes shitcoins)
+  min_liquidity_usd: 35000
+  
+  # Trade size limits
+  min_trade_size_usd: 100
+  max_trade_size_usd: 5000
+  
+  # Maximum % of portfolio per trade
+  max_portfolio_pct: 5
+  
+  # Cooldown between trades on same pair (seconds)
+  cooldown_seconds: 60
+  
+  # Maximum daily loss (bot halts if exceeded)
+  max_daily_loss_usd: 200
+  
+  # Slippage protection
+  max_slippage_pct: 3.0
+  
+  # Gas price limits (gwei)
+  max_gas_price_gwei: 50
+  
+  # Minimum profit after gas costs
+  min_profit_after_gas_usd: 5.00
+  
+  # Profit margin threshold (net/gross)
+  min_profit_margin_pct: 10
+
+# -------------------------------------------
+# BOT SETTINGS
+# -------------------------------------------
+
+bot:
+  # Start in dry-run mode (RECOMMENDED)
+  dry_run: true
+  
+  # Scan interval in seconds
+  scan_interval: 10
+  
+  # Maximum concurrent scans
+  max_concurrent_scans: 5
+  
+  # Pool refresh interval (minutes)
+  pool_refresh_interval: 30
+  
+  # Enable automatic pool discovery
+  auto_discover_pools: true
+  
+  # Maximum pools to track per DEX
+  max_pools_per_dex: 500
+  
+  # Log level
+  log_level: "INFO"
+  
+  # Enable Telegram alerts
+  telegram_enabled: false
+
+# -------------------------------------------
+# WALLET SETTINGS
+# -------------------------------------------
+
+wallet:
+  # Private key from environment (NEVER hardcode)
+  private_key_env: "PRIVATE_KEY"
+  
+  # Keystore path for encrypted storage
+  keystore_path: "data/keystore.json"
+
+# -------------------------------------------
+# RPC SETTINGS
+# -------------------------------------------
+
+rpc:
+  # Enable RPC failover
+  failover_enabled: true
+  
+  # Maximum retries
+  max_retries: 3
+  
+  # Enable caching
+  caching_enabled: true
+  
+  # Maximum RPC requests per second
+  max_rps: 10
+  
+  # Request timeout in seconds
+  request_timeout: 30
+
+# -------------------------------------------
+# ALERTING
+# -------------------------------------------
+
+alerts:
+  # Telegram bot token (from env)
+  telegram_token_env: "TELEGRAM_BOT_TOKEN"
+  telegram_chat_id_env: "TELEGRAM_CHAT_ID"
+  
+  # Alert thresholds
+  alert_on_trade: true
+  alert_on_error: true
+  alert_on_halt: true
+  
+  # Daily summary time (hour in UTC)
+  daily_summary_hour: 0
