@@ -1,4 +1,4 @@
-# 🎯 Strategic Analysis: Making Your Bot Better Than Competitors
+# 🎯 Strategic Analysis: Outperforming Competitors
 
 ## 📊 Current State
 
@@ -101,7 +101,7 @@ How to achieve:
    - Predict price movements before they happen
 ```
 
-**Implementation Priority:** MEDIUM
+**Implementation Priority: MEDIUM**
 
 ---
 
@@ -406,6 +406,94 @@ arbitrage:
 5. **Start with small amounts**
 
 6. **Scale up gradually**
+
+---
+
+## 📊 Key Metrics to Track
+
+### Performance Metrics:
+- **Opportunities found/hour**
+- **Trade success rate**
+- **Average profit per trade**
+- **Gas cost ratio**
+- **Total P&L**
+
+### Risk Metrics:
+- **Daily loss**
+- **Failed transaction rate**
+- **Slippage percentage**
+- **Wallet balance**
+
+### System Metrics:
+- **API latency**
+- **CPU/Memory usage**
+- **Error rate**
+- **Uptime**
+
+---
+
+## 🛠️ Technical Optimization Tips
+
+### 1. RPC Optimization
+- Use dedicated endpoints (not public RPCs)
+- Implement request caching
+- Use multiple providers for redundancy
+
+### 2. Database Optimization
+- Index frequently queried columns
+- Use connection pooling
+- Regular cleanup of old data
+
+### 3. Concurrency Tuning
+```python
+# Adjust based on your hardware
+max_concurrent_scans = 20  # CPU-bound
+max_concurrent_requests = 50  # Network-bound
+```
+
+### 4. Memory Management
+- Clear old cache entries
+- Use generators for large datasets
+- Monitor memory leaks
+
+---
+
+## 🔐 Security Best Practices
+
+### 1. Key Management
+- NEVER commit private keys to git
+- Use environment variables
+- Consider hardware wallets for production
+
+### 2. RPC Security
+- Use HTTPS endpoints
+- Validate RPC responses
+- Implement rate limiting
+
+### 3. Smart Contract Security
+- Audit all contracts
+- Use OpenZeppelin libraries
+- Test extensively on testnet
+
+### 4. Operational Security
+- Monitor for suspicious activity
+- Set up alerts for large trades
+- Have emergency stop procedures
+
+---
+
+## 📞 Support & Community
+
+### Resources:
+- **GitHub Issues:** [Report bugs](https://github.com/sherwoodexfinance/dex-arbitrage-bot/issues)
+- **Documentation:** [README.md](README.md)
+- **Improvements:** [IMPROVEMENTS.md](IMPROVEMENTS.md)
+
+### Contributing:
+1. Fork the repository
+2. Create feature branch
+3. Submit pull request
+4. Follow code style guidelines
 
 ---
 
