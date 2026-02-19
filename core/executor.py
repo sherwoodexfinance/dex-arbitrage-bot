@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from abis import UNISWAP_V2_ROUTER_ABI, UNISWAP_V3_QUOTER_ABI, ERC20_ABI
 
 from .wallet import Wallet
-from .pool_discovery import PoolInfo, DEXType
+from .pool_discovery import LiquidityPool as PoolInfo, DEXType
 from .scanner import ArbitrageOpportunity
 from .risk import TradeRecord
 

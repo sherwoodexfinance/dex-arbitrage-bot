@@ -6,7 +6,7 @@ Configurable risk limits, trade validation, and liquidity requirements.
 import asyncio
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum

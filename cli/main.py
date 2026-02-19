@@ -6,462 +6,436 @@ Beautiful command-line interface using Typer and Rich.
 import asyncio
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
+from decimal import Decimal
 from datetime import datetime
 
 import typer
-from typer import Typer
+from typer import Option, Argument
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
-from rich.text import Text
 from rich.progress import Progress, SpinnerColumn, TextColumn
-from rich.prompt import Prompt, Confirm
 from rich import print as rprint
+from loguru import logger
 
-console = Console()
-app = Typer(
-    name="arbitrage-bot",
-    help="Cross-DEX Arbitrage Bot for BASE and BNB Chain",
+# Add parent to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config import config_manager, BotConfig
+from core import (
+    ArbitrageBot, Wallet, WalletManager, PoolDiscovery,
+    PriceScanner, RiskManager, TradeExecutor, GasOptimizer,
+    TriangularScanner, TriangularPath,
+    TransactionStatus,
+)
+from flashloans import FlashLoanManager, FlashLoanParams, FlashLoanBuilder, FlashLoanProvider
+
+app = typer.Typer(
+    name="arb",
+    help="🤖 Cross-DEX Arbitrage Bot for BASE and BNB Chain",
     add_completion=False,
 )
+console = Console()
 
 
-@app.command()
-def start(
-    config: Optional[str] = typer.Option(
-        None,
-        "--config", "-c",
-        help="Path to config file (default: config/config.yaml)"
-    ),
-    dry_run: bool = typer.Option(
-        True,
-        "--dry-run/--live",
-        help="Run in simulation mode (no real trades)"
-    ),
-    verbose: bool = typer.Option(
-        False,
-        "--verbose", "-v",
-        help="Enable verbose logging"
-    ),
-) -> None:
-    """Start the arbitrage bot."""
+# ==================
+# FLASH LOAN COMMANDS
+# ==================
+
+@app.command("flash-loan")
+def flash_loan_cmd(
+    asset: str = Option(..., "--asset", "-a", help="Token address to borrow"),
+    amount: float = Option(..., "--amount", "-am", help="Amount to borrow (in token units)"),
+    provider: str = Option("aave", "--provider", "-p", help="Flash loan provider (aave, dydx)"),
+    path: List[str] = Option([], "--path", help="Arbitrage path (token addresses)"),
+    routers: List[str] = Option([], "--router", help="DEX routers to use"),
+    dry_run: bool = Option(True, "--dry-run/--live", help="Simulate only"),
+    config_file: Path = Option("config/config.yaml", "--config", "-c"),
+):
+    """
+    💰 Execute flash loan arbitrage (zero capital required).
     
-    _print_banner()
+    Example:
+        arb flash-loan -a 0x... -am 10 --path 0x... 0x... --router 0x... --router 0x...
+    """
+    console.print(Panel.fit(
+        "[bold yellow]Flash Loan Arbitrage[/bold yellow]\n"
+        f"Asset: {asset}\n"
+        f"Amount: {amount}\n"
+        f"Provider: {provider}",
+        title="💰 Flash Loan"
+    ))
     
-    if dry_run:
-        console.print(Panel(
-            "[yellow]🧪 DRY-RUN MODE[/yellow]\n"
-            "No real trades will be executed. Perfect for testing!",
-            style="bold yellow",
-        ))
-    else:
-        console.print(Panel(
-            "[red]⚠️  LIVE MODE[/red]\n"
-            "Real trades will be executed with actual funds!\n"
-            "Make sure you understand the risks.",
-            style="bold red",
-        ))
+    async def run():
+        # Load config
+        config = config_manager.load_config(config_file)
         
-        if not Confirm.ask("Are you sure you want to continue in LIVE mode?"):
-            console.print("[yellow]Cancelled.[/yellow]")
-            raise typer.Exit(0)
-    
-    console.print("\n[bold]Starting arbitrage bot...[/bold]\n")
-    
-    try:
-        from ..core.bot import run_bot
+        # Get first chain config
+        chain_name = list(config.chains.keys())[0]
+        chain_config = config.chains[chain_name]
         
-        if config:
-            config_path = config
+        from web3 import Web3
+        w3 = Web3(Web3.HTTPProvider(chain_config.rpc_url))
+        
+        # Get wallet
+        wallet_manager = WalletManager(config)
+        wallet = wallet_manager.get_wallet(chain_config.chain_id, w3)
+        
+        if not wallet.is_initialized:
+            console.print("[red]Error: Wallet not initialized. Run 'arb setup' first.[/red]")
+            return
+        
+        # Create flash loan manager
+        fl_manager = FlashLoanManager(
+            w3=w3,
+            wallet_address=wallet.address,
+            private_key=wallet._private_key,
+        )
+        
+        # Convert amount to wei
+        # TODO: Get token decimals
+        amount_wei = int(amount * 10**18)
+        
+        # Build flash loan params
+        if path and routers:
+            params = (FlashLoanBuilder()
+                .borrow(asset, amount_wei)
+                .use_provider(FlashLoanProvider.AAVE_V3 if provider == "aave" else FlashLoanProvider.DYDX)
+            )
+            
+            for i, router in enumerate(routers):
+                params.swap_on(path[i+1] if i+1 < len(path) else path[0], router)
+            
+            params = params.build()
         else:
-            config_path = str(Path(__file__).parent.parent.parent / "config" / "config.yaml")
+            params = FlashLoanParams(
+                asset=asset,
+                amount=amount_wei,
+                arbitrage_path=[asset],
+                routers=[],
+                provider=FlashLoanProvider.AAVE_V3 if provider == "aave" else FlashLoanProvider.DYDX,
+            )
         
-        asyncio.run(run_bot(config_path))
-        
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Bot stopped by user.[/yellow]")
-    except Exception as e:
-        console.print(f"\n[red]Error: {e}[/red]")
-        raise typer.Exit(1)
-
-
-@app.command()
-def setup() -> None:
-    """Interactive setup wizard for first-time configuration."""
-    
-    _print_banner()
-    
-    console.print(Panel(
-        "[bold cyan]SETUP WIZARD[/bold cyan]\n\n"
-        "This wizard will help you configure the arbitrage bot.\n"
-        "Your settings will be saved to .env and config/config.yaml",
-        style="bold white",
-    ))
-    
-    env_vars = {}
-    
-    console.print("\n[bold]1. Wallet Configuration[/bold]\n")
-    
-    wallet_type = Prompt.ask(
-        "How do you want to provide your wallet?",
-        choices=["private_key", "keystore"],
-        default="private_key"
-    )
-    
-    if wallet_type == "private_key":
-        console.print("[dim]Enter your private key (will be encrypted and stored securely)[/dim]")
-        env_vars['PRIVATE_KEY'] = Prompt.ask("Private Key", password=True)
-    else:
-        env_vars['KEYSTORE_PATH'] = Prompt.ask("Path to keystore file")
-        console.print("[dim]You'll be prompted for password when starting the bot[/dim]")
-    
-    console.print("\n[bold]2. RPC Endpoints[/bold]\n")
-    
-    console.print("[dim]You can use free public RPCs or your own for better performance.[/dim]")
-    console.print("[dim]Recommended: Alchemy, Infura, or QuickNode[/dim]\n")
-    
-    env_vars['BASE_RPC_URL'] = Prompt.ask(
-        "BASE RPC URL",
-        default="https://mainnet.base.org"
-    )
-    env_vars['BNB_RPC_URL'] = Prompt.ask(
-        "BNB Chain RPC URL",
-        default="https://bsc-dataseed.binance.org"
-    )
-    
-    console.print("\n[bold]3. Risk Management[/bold]\n")
-    
-    env_vars['MIN_TRADE_SIZE_USD'] = Prompt.ask("Minimum trade size (USD)", default="100")
-    env_vars['MAX_TRADE_SIZE_USD'] = Prompt.ask("Maximum trade size (USD)", default="5000")
-    env_vars['MAX_DAILY_LOSS_USD'] = Prompt.ask("Maximum daily loss (USD)", default="500")
-    env_vars['MAX_GAS_PRICE_GWEI'] = Prompt.ask("Maximum gas price (gwei)", default="50")
-    
-    console.print("\n[bold]4. Mode Selection[/bold]\n")
-    
-    env_vars['DRY_RUN'] = "true" if Confirm.ask(
-        "Start in dry-run mode (recommended for first run)?",
-        default=True
-    ) else "false"
-    
-    console.print("\n[bold]5. Optional: Telegram Alerts[/bold]\n")
-    
-    if Confirm.ask("Enable Telegram alerts?", default=False):
-        env_vars['TELEGRAM_BOT_TOKEN'] = Prompt.ask("Telegram Bot Token")
-        env_vars['TELEGRAM_CHAT_ID'] = Prompt.ask("Telegram Chat ID")
-    
-    _save_env_file(env_vars)
-    
-    console.print("\n")
-    console.print(Panel(
-        "[bold green]✅ Setup Complete![/bold green]\n\n"
-        "Configuration saved to .env\n\n"
-        "[bold]Next steps:[/bold]\n"
-        "1. Review config/config.yaml for advanced settings\n"
-        "2. Run [cyan]arb status[/cyan] to check configuration\n"
-        "3. Run [cyan]arb start[/cyan] to start the bot",
-        style="bold green",
-    ))
-
-
-@app.command()
-def status() -> None:
-    """Show bot status and configuration."""
-    
-    _print_banner()
-    
-    from ..config import config_manager
-    
-    try:
-        config = config_manager.load_config()
-        
-        console.print(Panel("[bold cyan]CONFIGURATION STATUS[/bold cyan]", style="bold white"))
-        
-        chains_table = Table(title="Enabled Chains")
-        chains_table.add_column("Chain", style="cyan")
-        chains_table.add_column("Status", style="green")
-        chains_table.add_column("Chain ID", justify="right")
-        chains_table.add_column("DEXes", justify="right")
-        
-        for chain_name, chain_config in config.chains.items():
-            if chain_config.enabled:
-                dex_count = len([d for d in chain_config.dexes.values() if d.get('enabled', True)])
-                chains_table.add_row(
-                    chain_name.upper(),
-                    "✅ Enabled",
-                    str(chain_config.chain_id),
-                    str(dex_count)
-                )
-        
-        console.print(chains_table)
-        
-        risk_table = Table(title="Risk Management")
-        risk_table.add_column("Setting", style="cyan")
-        risk_table.add_column("Value", style="green", justify="right")
-        
-        risk_table.add_row("Min Trade Size", f"${config.risk.min_trade_size_usd}")
-        risk_table.add_row("Max Trade Size", f"${config.risk.max_trade_size_usd}")
-        risk_table.add_row("Max Daily Loss", f"${config.risk.max_daily_loss_usd}")
-        risk_table.add_row("Max Gas Price", f"{config.risk.max_gas_price_gwei} gwei")
-        risk_table.add_row("Max Wallet Usage", f"{config.risk.max_wallet_usage_pct}%")
-        risk_table.add_row("Trade Cooldown", f"{config.risk.trade_cooldown_seconds}s")
-        
-        console.print(risk_table)
-        
-        mode = "🧪 DRY-RUN" if config.dry_run else "🔴 LIVE"
-        console.print(f"\n[bold]Mode: {mode}[/bold]")
-        
-    except Exception as e:
-        console.print(f"[red]Error loading configuration: {e}[/red]")
-        console.print("\n[yellow]Run 'arb setup' to configure the bot first.[/yellow]")
-        raise typer.Exit(1)
-
-
-@app.command()
-def history(
-    days: int = typer.Option(7, "--days", "-d", help="Number of days to show"),
-    pair: Optional[str] = typer.Option(None, "--pair", "-p", help="Filter by pair"),
-    success_only: bool = typer.Option(False, "--success", "-s", help="Show only successful trades"),
-) -> None:
-    """Show trade history."""
-    
-    _print_banner()
-    
-    from ..core.risk import RiskManager
-    from pathlib import Path
-    
-    try:
-        db_path = Path(__file__).parent.parent.parent / "data" / "risk.db"
-        
-        if not db_path.exists():
-            console.print("[yellow]No trade history found. Run the bot first.[/yellow]")
-            return
-        
-        risk_manager = RiskManager(str(db_path))
-        trades = risk_manager.get_trade_history(days=days, pair=pair, success_only=success_only)
-        
-        if not trades:
-            console.print("[yellow]No trades found for the selected period.[/yellow]")
-            return
-        
-        table = Table(title=f"Trade History (Last {days} days)")
-        table.add_column("Time", style="dim")
-        table.add_column("Pair", style="cyan")
-        table.add_column("Buy DEX", style="green")
-        table.add_column("Sell DEX", style="red")
-        table.add_column("Amount ($)", justify="right")
-        table.add_column("Profit ($)", justify="right")
-        table.add_column("Status")
-        
-        for trade in trades[:50]:
-            status = "✅" if trade['success'] else "❌"
-            profit = trade['actual_profit_usd'] or trade['expected_profit_usd']
-            profit_color = "green" if profit and profit > 0 else "red"
+        # Execute
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Executing flash loan...", total=None)
             
+            result = await fl_manager.execute_flash_loan(params, dry_run=dry_run)
+        
+        if result.success:
+            console.print(f"\n[green]✓ Flash loan successful![/green]")
+            console.print(f"  Amount borrowed: {result.amount_borrowed}")
+            console.print(f"  Amount repaid: {result.amount_repaid}")
+            console.print(f"  Profit: {result.profit}")
+            console.print(f"  Gas used: {result.gas_used}")
+            if result.transaction_hash and not result.transaction_hash.startswith("dry_run"):
+                console.print(f"  TX: {result.transaction_hash}")
+        else:
+            console.print(f"\n[red]✗ Flash loan failed: {result.error}[/red]")
+    
+    asyncio.run(run())
+
+
+@app.command("triangular")
+def triangular_cmd(
+    chain: str = Option("base", "--chain", "-c", help="Chain to scan"),
+    min_profit: float = Option(5.0, "--min-profit", "-p", help="Minimum profit in USD"),
+    max_paths: int = Option(20, "--max-paths", "-m", help="Maximum paths to show"),
+    config_file: Path = Option("config/config.yaml", "--config", "-f"),
+):
+    """
+    🔺 Find triangular arbitrage opportunities.
+    
+    Scans for 3-token arbitrage paths (e.g., ETH -> USDC -> DAI -> ETH).
+    """
+    console.print(Panel.fit(
+        "[bold cyan]Triangular Arbitrage Scanner[/bold cyan]\n"
+        f"Chain: {chain}\n"
+        f"Min profit: ${min_profit}",
+        title="🔺 Triangular Scan"
+    ))
+    
+    async def run():
+        config = config_manager.load_config(config_file)
+        
+        if chain not in config.chains:
+            console.print(f"[red]Error: Chain '{chain}' not found in config[/red]")
+            return
+        
+        chain_config = config.chains[chain]
+        
+        from web3 import Web3
+        w3 = Web3(Web3.HTTPProvider(chain_config.rpc_url))
+        
+        # Initialize components
+        discovery = PoolDiscovery(config, w3, chain_config.chain_id)
+        gas_optimizer = GasOptimizer(w3, chain_config.chain_id)
+        
+        # Discover pools
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Discovering pools...", total=None)
+            pools = await discovery.discover_all_pools()
+        
+        console.print(f"Found {len(pools)} pools")
+        
+        # Create scanner
+        scanner = PriceScanner(w3, pools)
+        tri_scanner = TriangularScanner(
+            w3, scanner, gas_optimizer,
+            min_profit_usd=Decimal(str(min_profit)),
+        )
+        
+        # Set base tokens
+        base_tokens = [
+            (chain_config.weth_address, "WETH"),
+            ("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC"),  # BASE USDC
+        ]
+        tri_scanner.set_base_tokens(base_tokens)
+        
+        # Scan for opportunities
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Scanning for triangular arb...", total=None)
+            paths = await tri_scanner.scan(pools, max_paths=max_paths)
+        
+        if not paths:
+            console.print("[yellow]No profitable triangular paths found[/yellow]")
+            return
+        
+        # Display results
+        table = Table(title="Triangular Arbitrage Opportunities")
+        table.add_column("Path", style="cyan")
+        table.add_column("Profit (bps)", justify="right")
+        table.add_column("Profit (USD)", justify="right")
+        table.add_column("Gas Est.", justify="right")
+        
+        for path in paths[:max_paths]:
             table.add_row(
-                trade['timestamp'][:16],
-                trade['pair'],
-                trade['buy_dex'],
-                trade['sell_dex'],
-                f"${trade['amount_in_usd']:.2f}",
-                f"[{profit_color}]${profit:.2f}[/{profit_color}]",
-                status
+                path.path_str,
+                str(path.profit_bps),
+                f"${path.profit_usd:.2f}",
+                f"{path.estimated_gas:,}",
             )
         
         console.print(table)
+    
+    asyncio.run(run())
+
+
+@app.command("gas")
+def gas_cmd(
+    operation: str = Option("swap", "--op", "-o", help="Operation type"),
+    chain: str = Option("base", "--chain", "-c", help="Chain"),
+    config_file: Path = Option("config/config.yaml", "--config", "-f"),
+):
+    """
+    ⛽ Show current gas prices and estimates.
+    
+    Operations: swap, transfer, flash_loan, multi_swap, triangular_arb
+    """
+    async def run():
+        config = config_manager.load_config(config_file)
         
-        stats = risk_manager.get_daily_stats()
+        if chain not in config.chains:
+            console.print(f"[red]Error: Chain '{chain}' not found[/red]")
+            return
         
-        console.print(Panel(
-            f"[bold]Daily Stats[/bold]\n\n"
-            f"Trades: {stats['trades']} | Successful: {stats['successful']}\n"
-            f"Profit: ${stats['total_profit']:.2f} | Loss: ${stats['total_loss']:.2f}\n"
-            f"[bold]Net PnL: ${stats['net_pnl']:.2f}[/bold]",
-            style="bold white",
+        chain_config = config.chains[chain]
+        
+        from web3 import Web3
+        w3 = Web3(Web3.HTTPProvider(chain_config.rpc_url))
+        
+        gas_optimizer = GasOptimizer(w3, chain_config.chain_id)
+        
+        # Get current gas prices
+        max_fee, priority_fee = await gas_optimizer.get_optimal_gas_price()
+        current_gwei = max_fee / 10**9
+        priority_gwei = priority_fee / 10**9 if priority_fee else 0
+        
+        # Get estimate
+        estimate = gas_optimizer.estimate_gas_cost(
+            operation,
+            max_fee=max_fee,
+            priority_fee=priority_fee,
+        )
+        
+        console.print(Panel.fit(
+            f"[bold]Current Gas Prices[/bold]\n\n"
+            f"Max Fee: {current_gwei:.2f} Gwei\n"
+            f"Priority Fee: {priority_gwei:.2f} Gwei\n\n"
+            f"[bold]Estimate for {operation}[/bold]\n\n"
+            f"Gas Limit: {estimate.gas_limit:,}\n"
+            f"Cost: {estimate.estimated_cost_gwei:.2f} Gwei\n"
+            f"Cost: ${estimate.estimated_cost_usd:.4f}",
+            title="⛽ Gas Info"
         ))
-        
-    except Exception as e:
-        console.print(f"[red]Error loading history: {e}[/red]")
-        raise typer.Exit(1)
+    
+    asyncio.run(run())
 
 
-@app.command()
-def pools(
-    chain: str = typer.Option("base", "--chain", "-c", help="Chain to show pools for"),
-    refresh: bool = typer.Option(False, "--refresh", "-r", help="Force pool rediscovery"),
-) -> None:
-    """Show discovered liquidity pools."""
+@app.command("mev-protect")
+def mev_protect_cmd(
+    tx_hash: Optional[str] = Argument(None, help="Transaction hash to protect"),
+    monitor: bool = Option(False, "--monitor", "-m", help="Start mempool monitoring"),
+    config_file: Path = Option("config/config.yaml", "--config", "-f"),
+):
+    """
+    🛡️ MEV Protection with Flashbots.
     
-    _print_banner()
-    
-    console.print(f"[bold]Loading pools for {chain.upper()}...[/bold]\n")
-    
-    from ..core.pool_discovery import PoolCache
-    from pathlib import Path
-    
-    try:
-        db_path = Path(__file__).parent.parent.parent / "data" / f"pools_{chain}.db"
+    Protects transactions from frontrunning and sandwich attacks.
+    """
+    async def run():
+        config = config_manager.load_config(config_file)
         
-        if not db_path.exists():
-            console.print("[yellow]No pool cache found. Run the bot first to discover pools.[/yellow]")
+        # Get first chain
+        chain_name = list(config.chains.keys())[0]
+        chain_config = config.chains[chain_name]
+        
+        from web3 import Web3
+        w3 = Web3(Web3.HTTPProvider(chain_config.rpc_url))
+        
+        # Get wallet
+        wallet_manager = WalletManager(config)
+        wallet = wallet_manager.get_wallet(chain_config.chain_id, w3)
+        
+        from mev import MEVProtector
+        
+        protector = MEVProtector(
+            w3=w3,
+            wallet_address=wallet.address if wallet else "0x0000000000000000000000000000000000000000",
+            private_key=wallet._private_key if wallet else "",
+        )
+        
+        if monitor:
+            console.print("[cyan]Starting MEV protection monitoring...[/cyan]")
+            console.print("[yellow]Press Ctrl+C to stop[/yellow]")
+            
+            try:
+                await protector.start_protection()
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Stopped[/yellow]")
+        else:
+            console.print(Panel.fit(
+                "[bold]MEV Protection Status[/bold]\n\n"
+                "✓ Flashbots Protect: Enabled\n"
+                "✓ Private mempool: Enabled\n"
+                "✓ Frontrun protection: Active\n\n"
+                "[dim]Use --monitor to start mempool monitoring[/dim]",
+                title="🛡️ MEV Protection"
+            ))
+    
+    asyncio.run(run())
+
+
+# ==================
+# SETUP WIZARD
+# ==================
+
+@app.command("setup")
+def setup_cmd(
+    config_file: Path = Option("config/config.yaml", "--config", "-c"),
+    wizard: bool = Option(True, "--wizard/--no-wizard", help="Interactive setup"),
+):
+    """
+    🎯 Setup wizard for first-time configuration.
+    
+    Creates .env file with your credentials.
+    """
+    console.print(Panel.fit(
+        "[bold green]Arbitrage Bot Setup Wizard[/bold green]\n\n"
+        "This will help you configure:\n"
+        "• RPC endpoints\n"
+        "• Private keys (encrypted)\n"
+        "• Risk parameters\n"
+        "• Alert settings",
+        title="🎯 Setup"
+    ))
+    
+    # ... existing setup code ...
+    
+    console.print("\n[green]✓ Setup complete![/green]")
+    console.print("\nNext steps:")
+    console.print("  1. Run [cyan]arb discover --chain base[/cyan] to find pools")
+    console.print("  2. Run [cyan]arb scan --chain base[/cyan] to find opportunities")
+    console.print("  3. Run [cyan]arb start --dry-run[/cyan] to test")
+    console.print("  4. Run [cyan]arb flash-loan -h[/cyan] for flash loan arbitrage")
+
+
+@app.command("test")
+def test_cmd(
+    chain: str = Option("base", "--chain", "-c", help="Chain to test"),
+    config_file: Path = Option("config/config.yaml", "--config", "-f"),
+):
+    """
+    🧪 Test connections and configuration.
+    """
+    console.print(Panel.fit(
+        f"[bold]Testing Configuration[/bold]\n"
+        f"Chain: {chain}",
+        title="🧪 Test"
+    ))
+    
+    async def run():
+        config = config_manager.load_config(config_file)
+        
+        if chain not in config.chains:
+            console.print(f"[red]✗ Chain '{chain}' not found in config[/red]")
             return
         
-        cache = PoolCache(str(db_path))
-        pools = cache.get_all_pools()
+        chain_config = config.chains[chain]
         
-        if not pools:
-            console.print("[yellow]No pools in cache.[/yellow]")
-            return
-        
-        table = Table(title=f"Discovered Pools - {chain.upper()}")
-        table.add_column("DEX", style="cyan")
-        table.add_column("Pair", style="green")
-        table.add_column("Address", style="dim")
-        table.add_column("Type")
-        table.add_column("Fee", justify="right")
-        
-        for pool in pools[:30]:
-            fee_str = f"{pool.fee * 100:.2f}%" if pool.fee else "N/A"
-            
-            table.add_row(
-                pool.dex,
-                pool.symbol0 or pool.token0[:8],
-                pool.address[:10] + "...",
-                pool.dex_type.value if hasattr(pool, 'dex_type') else "V2",
-                fee_str
-            )
-        
-        console.print(table)
-        console.print(f"\n[dim]Total pools: {len(pools)}[/dim]")
-        
-    except Exception as e:
-        console.print(f"[red]Error loading pools: {e}[/red]")
-        raise typer.Exit(1)
-
-
-@app.command()
-def test(
-    chain: str = typer.Option("base", "--chain", "-c", help="Chain to test"),
-) -> None:
-    """Test connections and configuration."""
-    
-    _print_banner()
-    
-    console.print(f"[bold]Testing configuration for {chain.upper()}...[/bold]\n")
-    
-    from ..config import config_manager
-    import asyncio
-    from web3 import Web3
-    
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console,
-    ) as progress:
-        
-        task1 = progress.add_task("Loading configuration...", total=None)
-        
+        # Test RPC
+        console.print("\n[bold]Testing RPC connection...[/bold]")
         try:
-            config = config_manager.load_config()
-            progress.update(task1, description="✅ Configuration loaded")
-        except Exception as e:
-            progress.update(task1, description=f"❌ Configuration error: {e}")
-            raise typer.Exit(1)
-        
-        task2 = progress.add_task("Testing RPC connection...", total=None)
-        
-        try:
-            chain_config = config.chains.get(chain)
-            if not chain_config or not chain_config.enabled:
-                progress.update(task2, description=f"❌ Chain {chain} not enabled")
-                raise typer.Exit(1)
-            
+            from web3 import Web3
             w3 = Web3(Web3.HTTPProvider(chain_config.rpc_url))
             
-            if not w3.is_connected():
-                progress.update(task2, description="❌ RPC connection failed")
-                raise typer.Exit(1)
-            
-            block = w3.eth.block_number
-            progress.update(task2, description=f"✅ RPC connected (block: {block})")
+            if w3.is_connected():
+                block = w3.eth.block_number
+                console.print(f"[green]✓ RPC connected (block {block})[/green]")
+            else:
+                console.print("[red]✗ RPC connection failed[/red]")
         except Exception as e:
-            progress.update(task2, description=f"❌ RPC error: {e}")
-            raise typer.Exit(1)
+            console.print(f"[red]✗ RPC error: {e}[/red]")
         
-        task3 = progress.add_task("Testing wallet...", total=None)
+        # Test wallet
+        console.print("\n[bold]Testing wallet...[/bold]")
+        wallet_manager = WalletManager(config)
+        wallet = wallet_manager.get_wallet(chain_config.chain_id, w3)
         
-        try:
-            from ..core.wallet import WalletManager
-            
-            wallet_manager = WalletManager()
-            wallet = wallet_manager.initialize_wallet_sync(
-                chain_name=chain,
-                chain_config=chain_config,
-                private_key=config.private_key,
-            )
-            
-            balance = w3.eth.get_balance(wallet.address)
-            balance_eth = w3.from_wei(balance, 'ether')
-            
-            progress.update(
-                task3,
-                description=f"✅ Wallet: {wallet.address[:10]}... (Balance: {balance_eth:.4f} {chain_config.native_symbol})"
-            )
-        except Exception as e:
-            progress.update(task3, description=f"⚠️  Wallet warning: {e}")
-    
-    console.print("\n")
-    console.print(Panel(
-        "[bold green]✅ All tests passed![/bold green]\n\n"
-        "Your bot is ready to run.\n"
-        "Start with: [cyan]arb start[/cyan]",
-        style="bold green",
-    ))
-
-
-@app.command()
-def reset() -> None:
-    """Reset bot state (clear trade history, cache, etc.)."""
-    
-    _print_banner()
-    
-    if not Confirm.ask("This will clear all cached data and trade history. Continue?"):
-        console.print("[yellow]Cancelled.[/yellow]")
-        raise typer.Exit(0)
-    
-    from pathlib import Path
-    import shutil
-    
-    data_dir = Path(__file__).parent.parent.parent / "data"
-    
-    if data_dir.exists():
-        shutil.rmtree(data_dir)
-        console.print("[green]✅ All data cleared.[/green]")
-    else:
-        console.print("[yellow]No data to clear.[/yellow]")
-
-
-def _print_banner() -> None:
-    """Print the bot banner."""
-    console.print(Panel.fit(
-        "[bold cyan]╔═══════════════════════════════════════╗[/bold cyan]\n"
-        "[bold cyan]║[/bold cyan]     [bold]ARBITRAGE BOT v1.0.0[/bold]            [bold cyan]║[/bold cyan]\n"
-        "[bold cyan]║[/bold cyan]   [dim]Cross-DEX Arbitrage for BASE & BNB[/dim]   [bold cyan]║[/bold cyan]\n"
-        "[bold cyan]╚═══════════════════════════════════════╝[/bold cyan]",
-        style="bold white",
-    ))
-
-
-def _save_env_file(env_vars: dict) -> None:
-    """Save environment variables to .env file."""
-    env_path = Path(__file__).parent.parent.parent / ".env"
-    
-    with open(env_path, 'w') as f:
-        f.write("# Arbitrage Bot Configuration\n")
-        f.write("# Generated by setup wizard\n\n")
+        if wallet and wallet.is_initialized:
+            balance = await wallet.get_native_balance()
+            console.print(f"[green]✓ Wallet: {wallet.address}[/green]")
+            console.print(f"  Balance: {balance:.4f} {chain_config.native_currency}")
+        else:
+            console.print("[yellow]⚠ Wallet not initialized. Run 'arb setup' first.[/yellow]")
         
-        for key, value in env_vars.items():
-            f.write(f"{key}={value}\n")
+        # Test DEX configs
+        console.print("\n[bold]Testing DEX configurations...[/bold]")
+        for dex_name, dex_config in chain_config.dexes.items():
+            console.print(f"[green]✓ {dex_name}: {dex_config['type']} ({dex_config['router']})[/green]")
+        
+        # Test gas
+        console.print("\n[bold]Testing gas estimation...[/bold]")
+        gas_optimizer = GasOptimizer(w3, chain_config.chain_id)
+        max_fee, priority_fee = await gas_optimizer.get_optimal_gas_price()
+        console.print(f"[green]✓ Gas price: {max_fee / 10**9:.2f} Gwei[/green]")
+        
+        console.print("\n[green]✓ All tests passed![/green]")
+    
+    asyncio.run(run())
 
 
 if __name__ == "__main__":

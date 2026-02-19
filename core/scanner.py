@@ -15,11 +15,11 @@ from pathlib import Path
 from web3 import Web3
 from loguru import logger
 
-# Add parent directory to path for imports
+# Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from abis import UNISWAP_V2_ROUTER_ABI, UNISWAP_V2_PAIR_ABI, UNISWAP_V3_QUOTER_ABI
+from abis import UNISWAP_V2_ROUTER_ABI, UNISWAP_V2_PAIR_ABI, UNISWAP_V3_POOL_ABI, UNISWAP_V3_QUOTER_ABI
 
-from .pool_discovery import PoolInfo, DEXType
+from .pool_discovery import LiquidityPool as PoolInfo, DEXType
 
 
 class OpportunityType(Enum):

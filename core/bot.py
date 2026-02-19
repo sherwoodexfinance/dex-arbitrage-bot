@@ -1,17 +1,21 @@
 """
 Arbitrage Bot Orchestrator
-Main bot loop that coordinates all components.
+Main bot loop that coordinates pool discovery, scanning, and execution.
 """
 
 import asyncio
 import signal
 import sys
-from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Optional
+from datetime import datetime
 from decimal import Decimal
-
+from pathlib import Path
+from typing import Optional, List
 from loguru import logger
+
+# Add project root to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config import config_manager, BotConfig
 from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
@@ -19,13 +23,14 @@ from rich.table import Table
 from rich.layout import Layout
 from rich.text import Text
 
-from ..config import config_manager, BotConfig
-from .logger import setup_logging, TelegramAlerter, log_opportunity, log_trade
-from .wallet import WalletManager
-from .pool_discovery import PoolDiscovery, PoolCache
+from .logger import setup_logging, TelegramAlerter, log_opportunity, log_trade, display_startup_banner
+from .wallet import WalletManager, Wallet
+from .pool_discovery import PoolDiscovery, LiquidityPool, DEXType
 from .scanner import PriceScanner, ArbitrageOpportunity
 from .risk import RiskManager, RiskAction, TradeRecord
 from .executor import TradeExecutor, TransactionStatus
+from .gas_optimizer import GasOptimizer
+from .triangular_arb import TriangularScanner
 
 
 console = Console()
@@ -59,8 +64,9 @@ class BotStats:
         self.total_gas_spent_usd += gas_usd
         self._profit_by_chain[chain] = self._profit_by_chain.get(chain, Decimal('0')) + profit_usd
     
-    def get_uptime(self) -> timedelta:
-        return datetime.utcnow() - self.start_time
+    def get_uptime(self):
+        from datetime import timedelta
+        return timedelta(seconds=int((datetime.utcnow() - self.start_time).total_seconds()))
     
     def get_success_rate(self) -> float:
         if self.trades_executed == 0:
@@ -89,23 +95,17 @@ class ArbitrageBot:
         
         self.risk_manager = RiskManager(
             db_path=str(Path(self.config.data_dir) / 'risk.db'),
-            min_trade_size_usd=self.config.risk.min_trade_size_usd,
-            max_trade_size_usd=self.config.risk.max_trade_size_usd,
-            max_wallet_usage_pct=self.config.risk.max_wallet_usage_pct,
-            max_daily_loss_usd=self.config.risk.max_daily_loss_usd,
-            max_loss_per_trade_pct=self.config.risk.max_loss_per_trade_pct,
-            max_gas_price_gwei=self.config.risk.max_gas_price_gwei,
-            max_trades_per_pair_hour=self.config.risk.max_trades_per_pair_hour,
-            trade_cooldown_seconds=self.config.risk.trade_cooldown_seconds,
-            max_consecutive_failures=self.config.risk.max_consecutive_failures,
+            min_liquidity_usd=self.config.risk.min_liquidity_usd if hasattr(self.config.risk, 'min_liquidity_usd') else 35000,
+            min_trade_size_usd=self.config.risk.min_trade_size_usd if hasattr(self.config.risk, 'min_trade_size_usd') else 100,
+            max_trade_size_usd=self.config.risk.max_trade_size_usd if hasattr(self.config.risk, 'max_trade_size_usd') else 10000,
             dry_run=self.config.dry_run,
         )
         
         self.scanners: dict[str, PriceScanner] = {}
         self.executors: dict[str, TradeExecutor] = {}
-        self.pool_caches: dict[str, PoolCache] = {}
+        self.discoveries: dict[str, PoolDiscovery] = {}
         
-        if self.config.alerts.telegram_enabled:
+        if hasattr(self.config, 'alerts') and self.config.alerts.telegram_enabled:
             self.alerter = TelegramAlerter(
                 bot_token=self.config.alerts.telegram_bot_token,
                 chat_id=self.config.alerts.telegram_chat_id,
@@ -133,9 +133,6 @@ class ArbitrageBot:
         
         if self.config.dry_run:
             logger.warning("🧪 DRY-RUN MODE ENABLED - No real trades will be executed")
-        
-        if self.config.mainnet_warning and not self.config.dry_run:
-            logger.warning("⚠️  MAINNET MODE - Real funds at risk!")
         
         await self._initialize_wallets()
         await self._initialize_scanners()
@@ -170,9 +167,9 @@ class ArbitrageBot:
                     wallet=wallet,
                     chain_id=chain_config.chain_id,
                     chain_name=chain_name,
-                    gas_multiplier=self.config.execution.gas_multiplier,
-                    max_gas_price_gwei=self.config.risk.max_gas_price_gwei,
-                    slippage_tolerance=self.config.execution.slippage_tolerance,
+                    gas_multiplier=self.config.execution.gas_multiplier if hasattr(self.config, 'execution') else 1.1,
+                    max_gas_price_gwei=self.config.risk.max_gas_price_gwei if hasattr(self.config.risk, 'max_gas_price_gwei') else 50,
+                    slippage_tolerance=self.config.execution.slippage_tolerance if hasattr(self.config, 'execution') else 0.005,
                     dry_run=self.config.dry_run,
                 )
                 
@@ -190,28 +187,21 @@ class ArbitrageBot:
             
             wallet = self.wallet_manager.get_wallet(chain_name)
             
-            pool_cache = PoolCache(
-                db_path=str(Path(self.config.data_dir) / f'pools_{chain_name}.db')
-            )
-            self.pool_caches[chain_name] = pool_cache
+            db_path = str(Path(self.config.data_dir) / f'pools_{chain_name}.db')
             
             discovery = PoolDiscovery(
                 w3=wallet.w3,
-                chain_name=chain_name,
-                dex_configs=config_manager.get_enabled_dexes(chain_name),
-                pool_cache=pool_cache,
+                chain_id=chain_config.chain_id,
+                db_path=db_path,
+                min_liquidity_usd=35000,
             )
+            self.discoveries[chain_name] = discovery
             
             self.scanners[chain_name] = PriceScanner(
                 w3=wallet.w3,
                 chain_name=chain_name,
-                dex_configs=config_manager.get_enabled_dexes(chain_name),
-                pool_cache=pool_cache,
-                discovery=discovery,
-                min_profit_usd=self.config.arbitrage.min_profit_usd,
-                min_profit_pct=self.config.arbitrage.min_profit_pct,
-                max_trade_size_usd=self.config.risk.max_trade_size_usd,
-                poll_interval_seconds=self.config.scanner.poll_interval_seconds,
+                chain_id=chain_config.chain_id,
+                native_token=chain_config.native_symbol,
             )
     
     async def run(self) -> None:
@@ -225,8 +215,11 @@ class ArbitrageBot:
                 logger.error("No scanners initialized. Check configuration.")
                 return
             
-            for chain_name, scanner in self.scanners.items():
-                await scanner.discover_pools(self.config.token_pairs)
+            # Discover pools first
+            for chain_name, discovery in self.discoveries.items():
+                logger.info(f"Discovering pools on {chain_name}...")
+                pools = await discovery.discover_all_pools()
+                logger.info(f"Found {len(pools)} pools on {chain_name}")
             
             scanner_tasks = [
                 asyncio.create_task(
@@ -235,15 +228,14 @@ class ArbitrageBot:
                 for chain_name, scanner in self.scanners.items()
             ]
             
-            dashboard_task = asyncio.create_task(self._run_dashboard())
-            
-            self._tasks = scanner_tasks + [dashboard_task]
+            self._tasks = scanner_tasks
             
             while self._running and not self._shutdown_requested:
                 await asyncio.sleep(1)
                 
-                if self.risk_manager.is_halted():
-                    logger.error(f"Bot halted: {self.risk_manager.get_halt_reason()}")
+                should_halt, reason = self.risk_manager.should_halt_trading()
+                if should_halt:
+                    logger.error(f"Bot halted: {reason}")
                     await asyncio.sleep(60)
             
         except Exception as e:
@@ -255,14 +247,34 @@ class ArbitrageBot:
         """Scan a single chain for opportunities."""
         logger.info(f"Starting scanner for {chain_name}")
         
+        discovery = self.discoveries.get(chain_name)
+        if not discovery:
+            logger.error(f"No discovery for {chain_name}")
+            return
+        
         while self._running and not self._shutdown_requested:
             try:
-                if self.risk_manager.is_halted():
+                should_halt, _ = self.risk_manager.should_halt_trading()
+                if should_halt:
                     await asyncio.sleep(10)
                     continue
                 
-                opportunities = await scanner.scan_for_opportunities(
-                    token_pairs=self.config.token_pairs
+                # Get pools from discovery
+                pools = await discovery.get_pools_for_pair(
+                    token0="",
+                    token1=""
+                )
+                
+                if not pools:
+                    logger.debug(f"No pools found for {chain_name}")
+                    await asyncio.sleep(10)
+                    continue
+                
+                # Scan for opportunities
+                opportunities = await scanner.scan_pools(
+                    pools=pools,
+                    trade_amount_usd=1000,
+                    min_profit_usd=5,
                 )
                 
                 for opp in opportunities:
@@ -270,7 +282,7 @@ class ArbitrageBot:
                     
                     await self._process_opportunity(opp, chain_name)
                 
-                await asyncio.sleep(scanner.poll_interval_seconds)
+                await asyncio.sleep(5)
                 
             except Exception as e:
                 logger.error(f"Scanner error on {chain_name}: {e}")
@@ -294,15 +306,19 @@ class ArbitrageBot:
         wallet = self.wallet_manager.get_wallet(chain_name)
         balance_usd = await self._get_wallet_balance_usd(wallet, chain_name)
         
-        gas_price = await scanner.get_gas_price() if (scanner := self.scanners.get(chain_name)) else 0
+        scanner = self.scanners.get(chain_name)
+        gas_price = await scanner.get_gas_price() if scanner else 0
         gas_gwei = gas_price / 1e9
         
-        risk_check = self.risk_manager.check_trade(
-            pair=opportunity.pair_symbol,
-            amount_usd=opportunity.amount_in_usd,
-            expected_profit_usd=opportunity.net_profit_usd,
-            current_gas_gwei=gas_gwei,
-            wallet_balance_usd=balance_usd,
+        risk_check = await self.risk_manager.validate_trade(
+            pair_key=opportunity.pair_symbol,
+            amount_usd=opportunity.net_profit_usd,
+            gross_profit_usd=opportunity.net_profit_usd,
+            gas_price_gwei=Decimal(str(gas_gwei)),
+            gas_estimate=300000,
+            pool1_liquidity=Decimal(str(opportunity.buy_pool.liquidity_usd if hasattr(opportunity.buy_pool, 'liquidity_usd') else 100000)),
+            pool2_liquidity=Decimal(str(opportunity.sell_pool.liquidity_usd if hasattr(opportunity.sell_pool, 'liquidity_usd') else 100000)),
+            portfolio_value_usd=Decimal(str(balance_usd)),
         )
         
         if risk_check.action == RiskAction.BLOCK:
@@ -323,8 +339,8 @@ class ArbitrageBot:
             pair=opportunity.pair_symbol,
             buy_dex=opportunity.buy_dex,
             sell_dex=opportunity.sell_dex,
-            amount_in_usd=opportunity.amount_in_usd,
-            expected_profit_usd=opportunity.net_profit_usd,
+            amount_in_usd=float(opportunity.amount_in if hasattr(opportunity, 'amount_in') else 0),
+            expected_profit_usd=float(opportunity.net_profit_usd),
             actual_profit_usd=float(tx_result.actual_profit) if tx_result.actual_profit else None,
             success=tx_result.status == TransactionStatus.SUCCESS,
             tx_hash=tx_result.tx_hash,
@@ -335,7 +351,15 @@ class ArbitrageBot:
             gas_cost_eth = (tx_result.gas_used * tx_result.gas_price) / 1e18
             trade_record.gas_cost_usd = float(gas_cost_eth * 3500)
         
-        self.risk_manager.record_trade(trade_record, chain_name)
+        self.risk_manager.record_trade(
+            pair=trade_record.pair,
+            dex1=trade_record.buy_dex,
+            dex2=trade_record.sell_dex,
+            amount_usd=Decimal(str(trade_record.amount_in_usd)),
+            profit_usd=Decimal(str(trade_record.actual_profit_usd or 0)),
+            gas_cost_usd=Decimal(str(trade_record.gas_cost_usd)),
+            status="success" if trade_record.success else "failed",
+        )
         
         self.stats.add_trade(
             profit_usd=tx_result.actual_profit or Decimal('0'),
@@ -353,7 +377,7 @@ class ArbitrageBot:
             status=tx_result.status.value,
         )
         
-        if self.alerter and self.config.alerts.alert_on_trade:
+        if self.alerter:
             await self.alerter.send_alert(
                 f"🔄 Trade: {opportunity.pair_symbol}\n"
                 f"Buy: {opportunity.buy_dex} | Sell: {opportunity.sell_dex}\n"
@@ -375,71 +399,6 @@ class ArbitrageBot:
         except Exception as e:
             logger.error(f"Error getting balance: {e}")
             return 0.0
-    
-    async def _run_dashboard(self) -> None:
-        """Run the live dashboard."""
-        while self._running and not self._shutdown_requested:
-            try:
-                self._render_dashboard()
-                await asyncio.sleep(2)
-            except Exception as e:
-                logger.error(f"Dashboard error: {e}")
-                await asyncio.sleep(5)
-    
-    def _render_dashboard(self) -> None:
-        """Render the dashboard."""
-        console.clear()
-        
-        layout = Layout()
-        layout.split(
-            Layout(name="header", size=3),
-            Layout(name="body", ratio=1),
-            Layout(name="footer", size=2),
-        )
-        
-        header_text = Text()
-        header_text.append("ARBITRAGE BOT", style="bold cyan")
-        if self.config.dry_run:
-            header_text.append(" [DRY-RUN]", style="bold yellow")
-        header_text.append(f" | Uptime: {str(self.stats.get_uptime()).split('.')[0]}")
-        
-        layout["header"].update(Panel(header_text, style="bold white"))
-        
-        body_table = Table(show_header=True, header_style="bold magenta")
-        body_table.add_column("Chain", style="cyan")
-        body_table.add_column("Status", style="green")
-        body_table.add_column("Opportunities", justify="right")
-        body_table.add_column("Trades", justify="right")
-        body_table.add_column("Profit", justify="right")
-        
-        for chain_name in self.scanners.keys():
-            status = "🟢 Running" if not self._shutdown_requested else "🔴 Stopped"
-            opps = self.stats._opportunities_by_pair.get(chain_name, 0)
-            trades = self.stats.trades_executed
-            
-            body_table.add_row(
-                chain_name.upper(),
-                status,
-                str(opps),
-                str(trades),
-                f"${float(self.stats.total_profit_usd):.2f}",
-            )
-        
-        layout["body"].update(body_table)
-        
-        risk_status = "🛑 HALTED" if self.risk_manager.is_halted() else "✅ OK"
-        daily_stats = self.risk_manager.get_daily_stats()
-        
-        footer_text = (
-            f"Risk: {risk_status} | "
-            f"Daily PnL: ${daily_stats['net_pnl']:.2f} | "
-            f"Trades: {daily_stats['trades']} | "
-            f"Errors: {self.stats.errors_count}"
-        )
-        
-        layout["footer"].update(Panel(footer_text, style="bold white"))
-        
-        console.print(layout)
     
     async def shutdown(self) -> None:
         """Gracefully shutdown the bot."""
@@ -470,7 +429,7 @@ class ArbitrageBot:
         summary_table.add_column("Metric", style="cyan")
         summary_table.add_column("Value", style="green", justify="right")
         
-        summary_table.add_row("Uptime", str(self.stats.get_uptime()).split('.')[0])
+        summary_table.add_row("Uptime", str(self.stats.get_uptime()))
         summary_table.add_row("Opportunities Found", str(self.stats.opportunities_found))
         summary_table.add_row("Trades Executed", str(self.stats.trades_executed))
         summary_table.add_row("Successful Trades", str(self.stats.trades_successful))
