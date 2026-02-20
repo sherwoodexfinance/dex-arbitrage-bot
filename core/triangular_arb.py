@@ -484,3 +484,68 @@ class TriangularExecutor:
             'success': False,
             'error': 'Real execution not implemented',
         }
+    
+    async def execute_triangular(
+        self,
+        path: TriangularPath,
+        amount_in: int,
+        dry_run: bool = False,
+    ) -> dict:
+        """Execute a triangular arbitrage path."""
+        logger.info(
+            f"{'[DRY-RUN] ' if dry_run else ''}"
+            f"Executing triangular: {path.token0[:8]}... → {path.token1[:8]}... → {path.token2[:8]}... → {path.token0[:8]}... "
+            f"| Amount: {amount_in}"
+        )
+        
+        if dry_run:
+            # Simulate execution
+            await asyncio.sleep(0.5)
+            return {
+                'success': True,
+                'profit': path.expected_profit,
+                'gas_used': 400000,
+                'tx_hash': '0x' + '0' * 64,
+            }
+        
+        # Real execution
+        try:
+            # Use MultiSwapExecutor for real execution
+            from .executor import MultiSwapExecutor, TradeExecutor
+            
+            # Create executor if not exists
+            if not hasattr(self, '_multi_swap_executor'):
+                # Need a TradeExecutor instance
+                # This should be passed during initialization
+                logger.warning("Real execution requires executor to be initialized")
+                return {
+                    'success': False,
+                    'error': 'Executor not initialized for real execution',
+                }
+            
+            # Execute multi-hop swap through the pools
+            result = await self._multi_swap_executor.execute_multi_hop_swap(
+                pools=[path.pool1, path.pool2, path.pool3],
+                amounts=[amount_in, 0, 0],  # Amounts will be calculated
+                gas_price=await self._get_gas_price(),
+            )
+            
+            if result.status.value == 'success':
+                return {
+                    'success': True,
+                    'profit': result.actual_profit,
+                    'gas_used': result.gas_used,
+                    'tx_hash': result.tx_hash,
+                }
+            else:
+                return {
+                    'success': False,
+                    'error': result.error,
+                }
+                
+        except Exception as e:
+            logger.error(f"Triangular execution failed: {e}")
+            return {
+                'success': False,
+                'error': str(e),
+            }

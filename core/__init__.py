@@ -2,13 +2,18 @@
 
 from .logger import setup_logging, log_trade, log_opportunity, log_error_with_context, display_startup_banner, TelegramAlerter
 from .wallet import Wallet, WalletManager, WalletError
-from .pool_discovery import PoolDiscovery, LiquidityPool, DEXType, TokenInfo
+from .pool_discovery import PoolDiscovery, TokenDiscovery, LiquidityPool, DEXType
 from .scanner import PriceScanner, ArbitrageOpportunity, OpportunityType
-from .risk import RiskManager, RiskAction, RiskCheckResult, TradeRecord
-from .executor import TradeExecutor, TransactionResult, TransactionStatus
+from .risk import RiskManager, TradeRecord, RiskCheckResult
+from .executor import TradeExecutor, TransactionResult, TransactionStatus, MultiSwapExecutor
 from .bot import ArbitrageBot
 from .gas_optimizer import GasOptimizer, GasEstimate, BatchTransactionBuilder, GasTracker
 from .triangular_arb import TriangularScanner, TriangularPath, TriangularOpportunity, TriangularExecutor
+from .concentrated_liquidity import (
+    ConcentratedLiquidityDetector,
+    ConcentratedLiquidityOpportunity,
+    format_opportunity,
+)
 
 __all__ = [
     'setup_logging',
@@ -21,19 +26,19 @@ __all__ = [
     'WalletManager',
     'WalletError',
     'PoolDiscovery',
+    'TokenDiscovery',
     'LiquidityPool',
     'DEXType',
-    'TokenInfo',
     'PriceScanner',
     'ArbitrageOpportunity',
     'OpportunityType',
     'RiskManager',
-    'RiskAction',
-    'RiskCheckResult',
     'TradeRecord',
+    'RiskCheckResult',
     'TradeExecutor',
     'TransactionResult',
     'TransactionStatus',
+    'MultiSwapExecutor',
     'ArbitrageBot',
     'GasOptimizer',
     'GasEstimate',
@@ -43,4 +48,7 @@ __all__ = [
     'TriangularPath',
     'TriangularOpportunity',
     'TriangularExecutor',
+    'ConcentratedLiquidityDetector',
+    'ConcentratedLiquidityOpportunity',
+    'format_opportunity',
 ]

@@ -520,7 +520,215 @@ class MultiSwapExecutor:
                 error="Pools and amounts length mismatch"
             )
         
-        return TransactionResult(
-            status=TransactionStatus.FAILED,
-            error="Multi-hop not implemented"
-        )
+        if not pools:
+            return TransactionResult(
+                status=TransactionStatus.FAILED,
+                error="No pools provided"
+            )
+        
+        try:
+            # Get the input token (token0 of first pool)
+            input_token = pools[0].token0_address
+            output_token = pools[-1].token1_address
+            
+            # For triangular arbitrage, input_token should equal output_token
+            # For multi-hop, they can be different
+            
+            if self.executor.dry_run:
+                logger.info(
+                    f"[DRY-RUN] Multi-hop swap: {len(pools)} pools | "
+                    f"Input: {input_token[:10]}... | Output: {output_token[:10]}..."
+                )
+                return TransactionResult(
+                    status=TransactionStatus.SUCCESS,
+                    tx_hash="0x" + "0" * 64,  # Fake hash for dry-run
+                    gas_used=300000 * len(pools),  # Estimate
+                    gas_price=gas_price,
+                    actual_profit=Decimal("10"),  # Placeholder
+                )
+            
+            # Real execution - approve tokens first
+            w3 = self.executor.w3
+            wallet = self.executor.wallet
+            
+            # Get router contract for first pool
+            router_address = pools[0].router_address
+            router_abi = UNISWAP_V2_ROUTER_ABI if pools[0].dex_type == DEXType.V2 else UNISWAP_V3_QUOTER_ABI
+            router = w3.eth.contract(
+                address=Web3.to_checksum_address(router_address),
+                abi=router_abi
+            )
+            
+            # Build swap path
+            path = []
+            for pool in pools:
+                if not path:
+                    path.append(Web3.to_checksum_address(pool.token0_address))
+                path.append(Web3.to_checksum_address(pool.token1_address))
+            
+            amount_in = amounts[0]
+            
+            # Approve input token
+            token_contract = w3.eth.contract(
+                address=Web3.to_checksum_address(input_token),
+                abi=ERC20_ABI
+            )
+            
+            # Check current allowance
+            allowance = await asyncio.to_thread(
+                lambda: token_contract.functions.allowance(
+                    wallet.address,
+                    router_address
+                ).call()
+            )
+            
+            if allowance < amount_in:
+                logger.info(f"Approving token {input_token[:10]}...")
+                nonce = await wallet.get_next_nonce()
+                approve_tx = await asyncio.to_thread(
+                    lambda: token_contract.functions.approve(
+                        router_address,
+                        amount_in
+                    ).build_transaction({
+                        'from': wallet.address,
+                        'gas': self.executor.APPROVAL_GAS,
+                        'gasPrice': gas_price,
+                        'nonce': nonce,
+                        'chainId': self.executor.chain_id,
+                    })
+                )
+                
+                signed = wallet.sign_transaction(approve_tx)
+                tx_hash = await asyncio.to_thread(
+                    lambda: w3.eth.send_raw_transaction(signed.rawTransaction)
+                )
+                
+                receipt = await asyncio.to_thread(
+                    lambda: w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+                )
+                
+                if receipt['status'] != 1:
+                    return TransactionResult(
+                        status=TransactionStatus.FAILED,
+                        error="Token approval failed"
+                    )
+            
+            # Execute multi-hop swap
+            deadline = int(time.time()) + (self.executor.DEFAULT_DEADLINE_MINUTES * 60)
+            
+            # Get expected output
+            try:
+                amounts_out = await asyncio.to_thread(
+                    lambda: router.functions.getAmountsOut(amount_in, path).call()
+                )
+                expected_output = amounts_out[-1]
+            except Exception as e:
+                logger.error(f"Failed to get amounts out: {e}")
+                return TransactionResult(
+                    status=TransactionStatus.FAILED,
+                    error=f"Failed to calculate output: {str(e)}"
+                )
+            
+            # Apply slippage
+            min_output = int(expected_output * (1 - self.executor.slippage_tolerance))
+            
+            # Build swap transaction
+            nonce = await wallet.get_next_nonce()
+            swap_tx = await asyncio.to_thread(
+                lambda: router.functions.swapExactTokensForTokens(
+                    amount_in,
+                    min_output,
+                    path,
+                    wallet.address,
+                    deadline
+                ).build_transaction({
+                    'from': wallet.address,
+                    'gas': self.executor.MAX_GAS_V2 * len(pools),
+                    'gasPrice': gas_price,
+                    'nonce': nonce,
+                    'chainId': self.executor.chain_id,
+                })
+            )
+            
+            # Estimate gas
+            gas_estimate = await self.executor._estimate_gas(swap_tx)
+            swap_tx['gas'] = int(gas_estimate * self.executor.gas_multiplier)
+            
+            # Sign and send
+            signed = wallet.sign_transaction(swap_tx)
+            tx_hash = await asyncio.to_thread(
+                lambda: w3.eth.send_raw_transaction(signed.rawTransaction)
+            )
+            
+            logger.info(f"Multi-hop swap sent: {tx_hash.hex()}")
+            
+            # Wait for receipt
+            receipt = await asyncio.to_thread(
+                lambda: w3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+            )
+            
+            if receipt['status'] == 1:
+                # Calculate profit
+                actual_profit = await self.executor._calculate_profit(
+                    amount_in,
+                    expected_output,
+                    receipt['gasUsed'],
+                    gas_price,
+                    18,  # Assume 18 decimals for output token
+                    "TOKEN"  # Placeholder
+                )
+                
+                return TransactionResult(
+                    status=TransactionStatus.SUCCESS,
+                    tx_hash=tx_hash.hex(),
+                    gas_used=receipt['gasUsed'],
+                    gas_price=gas_price,
+                    actual_profit=actual_profit,
+                    receipt=dict(receipt)
+                )
+            else:
+                return TransactionResult(
+                    status=TransactionStatus.FAILED,
+                    tx_hash=tx_hash.hex(),
+                    error="Transaction reverted",
+                    receipt=dict(receipt)
+                )
+                
+        except ContractLogicError as e:
+            logger.error(f"Contract logic error in multi-hop: {e}")
+            return TransactionResult(
+                status=TransactionStatus.FAILED,
+                error=f"Contract error: {str(e)}"
+            )
+        except Exception as e:
+            logger.error(f"Multi-hop swap failed: {e}")
+            return TransactionResult(
+                status=TransactionStatus.FAILED,
+                error=str(e)
+            )
+    
+    async def execute_atomic_multi_swap(
+        self,
+        pools: list[PoolInfo],
+        amounts: list[int],
+        use_flash_loan: bool = False,
+        flash_loan_amount: Optional[int] = None,
+    ) -> TransactionResult:
+        """
+        Execute atomic multi-hop swap (all succeed or all fail).
+        Uses smart contract for atomic execution.
+        """
+        if use_flash_loan and flash_loan_amount:
+            # Use flash loan contract for atomic execution
+            from flashloans import FlashLoanManager
+            
+            # Implementation would use the FlashLoanManager
+            # to execute everything in one atomic transaction
+            logger.info("Atomic execution with flash loan not yet fully implemented")
+            return TransactionResult(
+                status=TransactionStatus.FAILED,
+                error="Atomic flash loan execution coming soon"
+            )
+        
+        # Regular multi-hop (not fully atomic but sequential)
+        return await self.execute_multi_hop_swap(pools, amounts, await self.executor._get_gas_price())
